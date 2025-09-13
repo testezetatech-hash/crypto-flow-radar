@@ -1,0 +1,310 @@
+backend/package.json
+{
+  "name": "crypto-flow-radar-backend",
+  "version": "0.1.0",
+  "description": "Backend para CryptoFlow Radar: sinais em tempo real",
+  "main": "dist/index.js",
+  "scripts": {
+    "start": "ts-node src/index.ts",
+    "build": "tsc"
+  },
+  "dependencies": {
+    "axios": "^0.21.1",
+    "ws": "^8.0.0"
+  },
+  "devDependencies": {
+    "typescript": "^4.5.4",
+    "ts-node": "^10.0.0"
+  }
+}
+backend/tsconfig.json
+{
+  "compilerOptions": {
+    "target": "ES2020",
+    "module": "commonjs",
+    "strict": true,
+    "esModuleInterop": true,
+    "outDir": "dist",
+    "skipLibCheck": true
+  },
+  "include": ["src"]
+}
+backend/src/index.ts
+import WebSocket from 'ws';
+import axios from 'axios';
+
+type Signal = 'BUY' | 'SELL' | null;
+
+interface PairState {
+  cumulativeVolumeDelta: number;
+  ema50: number | null;
+  ema200: number | null;
+  signal: Signal;
+}
+
+const PAIRS = [
+  { exchange: 'binance', symbol: 'BTCUSDT' },
+  { exchange: 'binance', symbol: 'ETHUSDT' },
+  { exchange: 'coinbase', symbol: 'BTC-USD' },
+  { exchange: 'coinbase', symbol: 'ETH-USD' },
+];
+
+const state: Record<string, PairState> = {};
+
+PAIRS.forEach(p => {
+  const key = `${p.exchange}_${p.symbol}`;
+  state[key] = {
+    cumulativeVolumeDelta: 0,
+    ema50: null,
+    ema200: null,
+    signal: null,
+  };
+});
+
+function computeEMA(prevEma: number, price: number, period: number): number {
+  const k = 2 / (period + 1);
+  return price * k + prevEma * (1 - k);
+}
+
+function connectBinanceTrade(p: { exchange: string; symbol: string }) {
+  const ws = new WebSocket(`wss://stream.binance.com:9443/ws/${p.symbol.toLowerCase()}@aggTrade`);
+  const key = `${p.exchange}_${p.symbol}`;
+
+  ws.on('message', (data) => {
+    const msg = JSON.parse(data.toString());
+    const price = parseFloat(msg.p);
+    const qty = parseFloat(msg.q);
+    const isBuyerMaker = msg.m;
+
+    if (!isBuyerMaker) {
+      state[key].cumulativeVolumeDelta += qty;
+    } else {
+      state[key].cumulativeVolumeDelta -= qty;
+    }
+  });
+
+  ws.on('close', () => {
+    console.log(`Binance ws closed for ${p.symbol}, reconnecting...`);
+    setTimeout(() => connectBinanceTrade(p), 2000);
+  });
+}
+
+async function fetchCandles(exchange: string, symbol: string, interval = '1m', limit = 200) {
+  if (exchange === 'binance') {
+    const resp = await axios.get(`https://api.binance.com/api/v3/klines?symbol=${symbol}&interval=${interval}&limit=${limit}`);
+    return resp.data.map((k: any) => ({
+      time: k[0],
+      open: parseFloat(k[1]),
+      high: parseFloat(k[2]),
+      low: parseFloat(k[3]),
+      close: parseFloat(k[4]),
+      volume: parseFloat(k[5]),
+    }));
+  } else if (exchange === 'coinbase') {
+    const resp = await axios.get(`https://api.pro.coinbase.com/products/${symbol}/candles?granularity=60&limit=${limit}`);
+    return resp.data.map((c: any) => ({
+      time: c[0] * 1000,
+      open: parseFloat(c[3]),
+      high: parseFloat(c[2]),
+      low: parseFloat(c[1]),
+      close: parseFloat(c[4]),
+      volume: parseFloat(c[5]),
+    }));
+  }
+  return [];
+}
+
+async function updateSignal(p: { exchange: string; symbol: string }) {
+  const key = `${p.exchange}_${p.symbol}`;
+  const st = state[key];
+  const candles = await fetchCandles(p.exchange, p.symbol, '1m', 200);
+  if (candles.length < 200) return;
+
+  let ema50 = candles[0].close;
+  let ema200 = candles[0].close;
+  for (let i = 1; i < candles.length; i++) {
+    ema50 = computeEMA(ema50, candles[i].close, 50);
+    ema200 = computeEMA(ema200, candles[i].close, 200);
+  }
+  st.ema50 = ema50;
+  st.ema200 = ema200;
+
+  if (st.ema50 > st.ema200 && st.cumulativeVolumeDelta > 0) {
+    st.signal = 'BUY';
+  } else if (st.ema50 < st.ema200 && st.cumulativeVolumeDelta < 0) {
+    st.signal = 'SELL';
+  } else {
+    st.signal = null;
+  }
+}
+
+function startBackend() {
+  PAIRS.forEach(p => {
+    if (p.exchange === 'binance') connectBinanceTrade(p);
+  });
+
+  setInterval(() => {
+    PAIRS.forEach(p => updateSignal(p).catch(console.error));
+  }, 5000);
+}
+
+import { Server } from 'ws';
+
+const wss = new Server({ port: 8080 });
+wss.on('connection', ws => {
+  console.log('Frontend conectado');
+  const interval = setInterval(() => {
+    const snapshot: Record<string, any> = {};
+    PAIRS.forEach(p => {
+      const key = `${p.exchange}_${p.symbol}`;
+      snapshot[key] = {
+        signal: state[key].signal,
+        ema50: state[key].ema50,
+        ema200: state[key].ema200,
+        cumulativeVolumeDelta: state[key].cumulativeVolumeDelta,
+      };
+    });
+    ws.send(JSON.stringify(snapshot));
+  }, 5000);
+  ws.on('close', () => {
+    clearInterval(interval);
+  });
+});
+
+startBackend();
+frontend/package.json
+{
+  "name": "crypto-flow-radar-frontend",
+  "version": "1.0.0",
+  "scripts": {
+    "start": "parcel index.html",
+    "build": "parcel build index.html"
+  },
+  "devDependencies": {
+    "parcel": "^2.9.3",
+    "typescript": "^4.5.4"
+  }
+}
+frontend/index.html
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Crypto Flow Radar</title>
+  <style>
+    body {
+      font-family: sans-serif;
+      margin: 0;
+      padding: 0;
+      background: #111;
+      color: #fff;
+    }
+
+    #chart {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      padding: 16px;
+    }
+
+    .signal {
+      font-size: 1.2em;
+      padding: 10px;
+      border-radius: 5px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .buy {
+      background-color: #003300;
+      color: #00ff00;
+    }
+
+    .sell {
+      background-color: #330000;
+      color: #ff4444;
+    }
+
+    .arrow {
+      font-size: 2em;
+    }
+  </style>
+</head>
+<body>
+  <h1 style="text-align: center; padding: 16px 0;">📊 Crypto Flow Radar</h1>
+  <div id="chart">Carregando sinais...</div>
+
+  <script type="module" src="./src/main.ts"></script>
+</body>
+</html>
+frontend/src/main.ts
+interface SignalData {
+  signal: 'BUY' | 'SELL' | null;
+  ema50: number | null;
+  ema200: number | null;
+  cumulativeVolumeDelta: number;
+}
+
+const chart = document.getElementById('chart')!;
+
+const ws = new WebSocket('ws://localhost:8080');
+
+ws.onmessage = (msg) => {
+  const data: Record<string, SignalData> = JSON.parse(msg.data);
+  chart.innerHTML = '';
+
+  Object.entries(data).forEach(([pair, info]) => {
+    const div = document.createElement('div');
+    div.classList.add('signal');
+
+    if (info.signal === 'BUY') {
+      div.classList.add('buy');
+      div.innerHTML = `<span class="arrow">⬆️</span> <strong>${pair}</strong>: SINAL DE COMPRA`;
+    } else if (info.signal === 'SELL') {
+      div.classList.add('sell');
+      div.innerHTML = `<span class="arrow">⬇️</span> <strong>${pair}</strong>: SINAL DE VENDA`;
+    } else {
+      div.innerHTML = `<strong>${pair}</strong>: Sem sinal claro`;
+    }
+
+    chart.appendChild(div);
+  });
+};
+.gitignore
+node_modules/
+dist/
+.cache/
+.env
+README.md
+# 🚀 Crypto Flow Radar
+
+Ferramenta visual de análise de confluência de indicadores em tempo real para criptomoedas.
+
+### Funcionalidades:
+- 📉 Identificação de sinais de COMPRA/VENDA com base em:
+  - EMA 50 / EMA 200
+  - CVD (Cumulative Volume Delta)
+- 🟢 Seta para cima indica compra
+- 🔴 Seta para baixo indica venda
+
+### Exchanges integradas:
+- Binance
+- Coinbase
+
+### Ativos monitorados:
+- BTC, ETH, SOL, DOGE, SHIB, PEPE
+- Criptos indexadas: S&P 500, Nvidia, Dólar, Ouro (em breve)
+
+### Execução:
+Backend em Node.js com WebSocket  
+Frontend em HTML/TypeScript com Parcel
+
+---
+
+### 👨‍💻 Como rodar:
+1. Rode o backend:
+2. Rode o frontend:
+
+---
